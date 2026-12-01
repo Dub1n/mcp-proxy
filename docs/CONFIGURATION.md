@@ -132,3 +132,26 @@ Example override file:
 ```
 
 At startup the proxy logs any warnings (e.g., invalid master renames) and applies overrides consistently across manifests, `initialize`, `tools/list`, and `tools/call` responses.
+
+## Prompt overrides
+
+In the JSON file selected by `manifest.toolOverridesPath`, set
+`servers.<name>.prompts.<prompt>.enabled` to `false` to block an exact prompt
+name for that downstream server:
+
+```json
+{
+  "servers": {
+    "sh": {
+      "prompts": {
+        "examples": { "enabled": false }
+      }
+    }
+  }
+}
+```
+
+Restart the proxy after editing the file. The blocked prompt is neither listed
+nor available through `prompts/get`, on either the shared endpoint or the
+server-specific endpoint. Prompts from other servers and all tools are
+unaffected. Prompt rules are not supported in inline `manifest.toolOverrides`.

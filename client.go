@@ -21,6 +21,7 @@ type Client struct {
 	needManualStart bool
 	client          *client.Client
 	options         *OptionsV2
+	promptOverrides map[string]promptOverrideConfig
 }
 
 func newMCPClient(name string, conf *MCPClientConfigV2) (*Client, error) {
@@ -215,6 +216,9 @@ func (c *Client) addPromptsToServer(ctx context.Context, srv *Server) error {
 		}
 		log.Printf("<%s> Successfully listed %d prompts", c.name, len(prompts.Prompts))
 		for _, prompt := range prompts.Prompts {
+			if rule := c.promptOverrides[prompt.Name]; rule.Enabled != nil && !*rule.Enabled {
+				continue
+			}
 			log.Printf("<%s> Adding prompt %s", c.name, prompt.Name)
 			srv.mcpServer.AddPrompt(prompt, c.client.GetPrompt)
 			srv.addPrompt(prompt)

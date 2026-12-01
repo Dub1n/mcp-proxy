@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,9 +17,14 @@ type toolOverrideFile struct {
 }
 
 type toolOverrideFragment struct {
-	Enabled  *bool                          `json:"enabled,omitempty"`
-	Metadata map[string]any                 `json:"metadata,omitempty"`
-	Tools    map[string]*ToolOverrideConfig `json:"tools,omitempty"`
+	Enabled  *bool                           `json:"enabled,omitempty"`
+	Metadata map[string]any                  `json:"metadata,omitempty"`
+	Tools    map[string]*ToolOverrideConfig  `json:"tools,omitempty"`
+	Prompts  map[string]promptOverrideConfig `json:"prompts,omitempty"`
+}
+
+type promptOverrideConfig struct {
+	Enabled *bool `json:"enabled,omitempty"`
 }
 
 type ToolOverrideSet struct {
@@ -57,21 +63,8 @@ func loadToolOverridesFromPath(path string) (*ToolOverrideSet, error) {
 		if fragment == nil {
 			continue
 		}
-		copyFragment := &toolOverrideFragment{}
-		if fragment.Enabled != nil {
-			copyFragment.Enabled = copyBoolPointer(fragment.Enabled)
-		}
-		if len(fragment.Metadata) > 0 {
-			copyFragment.Metadata = copyStringAnyMap(fragment.Metadata)
-		}
-		if len(fragment.Tools) > 0 {
-			copyFragment.Tools = make(map[string]*ToolOverrideConfig, len(fragment.Tools))
-			for toolName, cfg := range fragment.Tools {
-				copyFragment.Tools[toolName] = copyToolOverrideConfig(cfg)
-			}
-			mergeToolOverrideInto(set.ToolOverrides, fragment.Tools)
-		}
-		set.Servers[name] = copyFragment
+		set.Servers[name] = copyFragment(fragment)
+		mergeToolOverrideInto(set.ToolOverrides, fragment.Tools)
 	}
 	if raw.Master != nil {
 		set.Master = &toolOverrideFragment{}
@@ -468,6 +461,7 @@ func copyFragment(src *toolOverrideFragment) *toolOverrideFragment {
 	if len(src.Tools) > 0 {
 		dst.Tools = copyToolOverrideMap(src.Tools)
 	}
+	dst.Prompts = maps.Clone(src.Prompts)
 	return dst
 }
 
@@ -516,6 +510,13 @@ func mergeOverrideSets(base, extra *ToolOverrideSet) *ToolOverrideSet {
 				dst.Tools = make(map[string]*ToolOverrideConfig)
 			}
 			mergeToolOverrideInto(dst.Tools, fragment.Tools)
+		}
+		if len(fragment.Prompts) > 0 {
+			if dst.Prompts == nil {
+				dst.Prompts = maps.Clone(fragment.Prompts)
+			} else {
+				maps.Copy(dst.Prompts, fragment.Prompts)
+			}
 		}
 	}
 	if extra.Master != nil {

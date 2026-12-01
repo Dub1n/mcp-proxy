@@ -786,6 +786,11 @@ func startHTTPServer(config *Config) error {
 		if err != nil {
 			return err
 		}
+		if toolOverrides != nil {
+			if fragment := toolOverrides.Servers[name]; fragment != nil {
+				mcpClient.promptOverrides = fragment.Prompts
+			}
+		}
 		server, err := newMCPServer(name, config.McpProxy, clientConfig)
 		if err != nil {
 			return err
