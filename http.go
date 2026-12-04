@@ -269,8 +269,9 @@ type jsonrpcRequest struct {
 }
 
 type jsonrpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 type jsonrpcResponse struct {
@@ -908,8 +909,28 @@ func startHTTPServer(config *Config) error {
 			}
 
 			switch req.Method {
+			case "events/list", "events/subscribe", "events/unsubscribe":
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				_ = json.NewEncoder(w).Encode(runEventsCommand(r.Context(), config.McpProxy.EventsCommand, req))
+				return
+
 			case "initialize":
 				result := initializeResult(config, liveServers(), catalog.current.Load().tools)
+				if config.McpProxy.EventsCommand != nil {
+					if caps, ok := result["capabilities"].(map[string]any); ok {
+						caps["events"] = map[string]any{}
+					}
+					var init struct {
+						ProtocolVersion string `json:"protocolVersion"`
+					}
+					if json.Unmarshal(req.Params, &init) == nil {
+						switch init.ProtocolVersion {
+						case "2025-03-26", "2025-06-18", "2025-11-25":
+							result["protocolVersion"] = init.ProtocolVersion
+						}
+					}
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, result))
 				return

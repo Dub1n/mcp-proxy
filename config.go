@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	nethttp "net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -101,12 +102,13 @@ type AnnotationOverrideConfig struct {
 }
 
 type MCPProxyConfigV2 struct {
-	BaseURL string        `json:"baseURL"`
-	Addr    string        `json:"addr"`
-	Name    string        `json:"name"`
-	Version string        `json:"version"`
-	Type    MCPServerType `json:"type,omitempty"`
-	Options *OptionsV2    `json:"options,omitempty"`
+	BaseURL       string                `json:"baseURL"`
+	Addr          string                `json:"addr"`
+	Name          string                `json:"name"`
+	Version       string                `json:"version"`
+	Type          MCPServerType         `json:"type,omitempty"`
+	Options       *OptionsV2            `json:"options,omitempty"`
+	EventsCommand *StdioMCPClientConfig `json:"eventsCommand,omitempty"`
 }
 
 type MCPClientConfigV2 struct {
@@ -227,6 +229,9 @@ func load(path string, insecure, expandEnv bool, httpHeaders string, httpTimeout
 
 	if conf.McpProxy == nil {
 		return nil, errors.New("mcpProxy is required")
+	}
+	if events := conf.McpProxy.EventsCommand; events != nil && !filepath.IsAbs(events.Command) {
+		return nil, errors.New("eventsCommand requires an absolute executable path")
 	}
 	if conf.McpProxy.Options == nil {
 		conf.McpProxy.Options = &OptionsV2{}
