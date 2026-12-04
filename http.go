@@ -808,44 +808,7 @@ func startHTTPServer(config *Config) error {
 		}
 	}()
 
-	// helper: try multiple internal POST targets for a server and return the first 2xx
-	tryDispatch := func(serverName string, body []byte, r *http.Request, rr *responseRecorder) (chosen string, status int) {
-		base := routeFor(baseURL.Path, serverName)
-		paths := []string{
-			path.Join(base, "mcp"),
-			base,                          // "/<name>/"
-			strings.TrimSuffix(base, "/"), // "/<name>"
-			path.Join(base, "message"),
-			path.Join(base, "messages"),
-			path.Join(base, "send"),
-			path.Join(base, "rpc"),
-			path.Join(base, "jsonrpc"),
-		}
-		for _, p := range paths {
-			ctxTimeout, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			defer cancel()
-			r2 := r.Clone(ctxTimeout)
-			r2.Method = http.MethodPost
-			r2.URL = &url.URL{Path: p}
-			r2.RequestURI = ""
-			r2.Body = io.NopCloser(bytes.NewReader(body))
-			r2.Header = r.Header.Clone()
-			r2.Header.Set("X-Proxy-Internal", "1") // <— add this line
-			if r2.Header.Get("Content-Type") == "" {
-				r2.Header.Set("Content-Type", "application/json")
-			}
-
-			tmp := newResponseRecorder()
-			httpMux.ServeHTTP(tmp, r2)
-			if tmp.StatusCode >= 200 && tmp.StatusCode <= 204 {
-				*rr = *tmp
-				return p, tmp.StatusCode
-			}
-		}
-		// none matched; surface the best info from the last attempt
-		last := paths[len(paths)-1]
-		return last, http.StatusNotFound
-	}
+	tryDispatch := (facadeDispatcher{basePath: baseURL.Path, clients: config.McpServers, handler: httpMux}).dispatch
 
 	// ---- /mcp facade ----
 	httpMux.HandleFunc(mcpPath, func(w http.ResponseWriter, r *http.Request) {

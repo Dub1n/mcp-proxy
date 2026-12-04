@@ -155,3 +155,23 @@ Restart the proxy after editing the file. The blocked prompt is neither listed
 nor available through `prompts/get`, on either the shared endpoint or the
 server-specific endpoint. Prompts from other servers and all tools are
 unaffected. Prompt rules are not supported in inline `manifest.toolOverrides`.
+
+## Catalog readiness
+
+The origin manifest, HTTP `/tools/list`, and MCP `tools/list` share an
+effective catalog. The proxy can seed it from `tool_catalog_cache.json`
+in the configured state home and replaces each server's descriptors when it
+registers or reports a tool-list change. An unavailable server may still have
+cached descriptors, but the proxy will not dispatch those tools before the
+server registers. Startup attempts are bounded; servers not marked fatal by
+`panicIfInvalid` retry with backoff.
+
+## Optional Events and dispatch controls
+
+- `mcpProxy.eventsCommand` may name an absolute executable with `args` and
+  `env`. The facade passes a bounded JSON-RPC request on standard input for
+  `events/list`, `events/subscribe`, and `events/unsubscribe`. Omit it to leave
+  Events disabled. Use an owner-controlled command and configuration.
+- `mcpServers.<name>.options.dispatchTimeoutSeconds` sets one deadline across
+  all internal route attempts for that server. It accepts 0–120 seconds;
+  `0` or omission retains the 30-second default.

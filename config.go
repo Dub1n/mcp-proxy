@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log"
 	nethttp "net/http"
 	"path/filepath"
@@ -64,10 +65,11 @@ type ToolFilterConfig struct {
 }
 
 type OptionsV2 struct {
-	PanicIfInvalid optional.Field[bool] `json:"panicIfInvalid,omitempty"`
-	LogEnabled     optional.Field[bool] `json:"logEnabled,omitempty"`
-	AuthTokens     []string             `json:"authTokens,omitempty"`
-	ToolFilter     *ToolFilterConfig    `json:"toolFilter,omitempty"`
+	PanicIfInvalid         optional.Field[bool] `json:"panicIfInvalid,omitempty"`
+	LogEnabled             optional.Field[bool] `json:"logEnabled,omitempty"`
+	AuthTokens             []string             `json:"authTokens,omitempty"`
+	ToolFilter             *ToolFilterConfig    `json:"toolFilter,omitempty"`
+	DispatchTimeoutSeconds int                  `json:"dispatchTimeoutSeconds,omitempty"`
 }
 
 type ManifestConfig struct {
@@ -236,9 +238,12 @@ func load(path string, insecure, expandEnv bool, httpHeaders string, httpTimeout
 	if conf.McpProxy.Options == nil {
 		conf.McpProxy.Options = &OptionsV2{}
 	}
-	for _, clientConfig := range conf.McpServers {
+	for name, clientConfig := range conf.McpServers {
 		if clientConfig.Options == nil {
 			clientConfig.Options = &OptionsV2{}
+		}
+		if seconds := clientConfig.Options.DispatchTimeoutSeconds; seconds < 0 || seconds > 120 {
+			return nil, fmt.Errorf("invalid dispatchTimeoutSeconds for %s: expected 0 to 120", name)
 		}
 		if clientConfig.Options.AuthTokens == nil {
 			clientConfig.Options.AuthTokens = conf.McpProxy.Options.AuthTokens
