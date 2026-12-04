@@ -203,8 +203,8 @@ func hashSchema(record map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func buildLiveCatalogSnapshot(config *Config, servers map[string]*Server, overrides *ToolOverrideSet, intended *catalogFile, generatedAt time.Time) map[string]any {
-	snapshot := buildInitializeResult(config, servers, overrides, intended)
+func buildLiveCatalogSnapshot(config *Config, servers map[string]*Server, catalog *toolCatalogView, generatedAt time.Time) map[string]any {
+	snapshot := initializeResult(config, servers, catalog.tools)
 	snapshot["generatedAt"] = generatedAt.UTC().Format(time.RFC3339Nano)
 	return snapshot
 }

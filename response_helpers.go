@@ -1,10 +1,14 @@
 package main
 
 import (
+	"maps"
+	"slices"
 	"sort"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
+
+const facadeProtocolVersion = "2024-11-05"
 
 type aggregatedTool struct {
 	descriptor map[string]any
@@ -36,7 +40,8 @@ func (a *aggregatedTool) serverList() []string {
 
 func collectTools(servers map[string]*Server, overrides *ToolOverrideSet, intended *catalogFile) []map[string]any {
 	seen := make(map[string]*aggregatedTool)
-	for serverName, srv := range servers {
+	for _, serverName := range slices.Sorted(maps.Keys(servers)) {
+		srv := servers[serverName]
 		if !serverEnabled(overrides, serverName) {
 			continue
 		}
@@ -50,9 +55,7 @@ func collectTools(servers map[string]*Server, overrides *ToolOverrideSet, intend
 					descriptor = mergeToolDescriptors(copyStringAnyMap(intendedTool), descriptor)
 				}
 			}
-			if tool.Name == facadeSearchToolName {
-				descriptor = ensureSearchDescriptor(descriptor)
-			} else if tool.Name == facadeFetchToolName {
+			if tool.Name == facadeFetchToolName {
 				descriptor = ensureFetchDescriptor(descriptor)
 			}
 			if descriptor == nil {
@@ -71,11 +74,6 @@ func collectTools(servers map[string]*Server, overrides *ToolOverrideSet, intend
 		}
 	}
 
-	if _, ok := seen[facadeSearchToolName]; !ok && toolEnabled(overrides, "facade", facadeSearchToolName) {
-		entry := newAggregatedTool(ensureSearchDescriptor(nil))
-		entry.addServer("facade")
-		seen[facadeSearchToolName] = entry
-	}
 	if _, ok := seen[facadeFetchToolName]; !ok && toolEnabled(overrides, "facade", facadeFetchToolName) {
 		entry := newAggregatedTool(ensureFetchDescriptor(nil))
 		entry.addServer("facade")
@@ -354,15 +352,15 @@ func collectResourceTemplates(servers map[string]*Server) []map[string]any {
 }
 
 func buildInitializeResult(config *Config, servers map[string]*Server, overrides *ToolOverrideSet, intended *catalogFile) map[string]any {
-	tools := collectTools(servers, overrides, intended)
+	return initializeResult(config, servers, collectTools(servers, overrides, intended))
+}
+
+func initializeResult(config *Config, servers map[string]*Server, tools []map[string]any) map[string]any {
 	prompts := collectPrompts(servers)
 	resources := collectResources(servers)
 	resourceTemplates := collectResourceTemplates(servers)
 
-	capabilities := map[string]any{}
-	if len(tools) > 0 {
-		capabilities["tools"] = map[string]any{"listChanged": false}
-	}
+	capabilities := map[string]any{"tools": map[string]any{"listChanged": true}}
 	if len(prompts) > 0 {
 		capabilities["prompts"] = map[string]any{"listChanged": false}
 	}
@@ -380,7 +378,7 @@ func buildInitializeResult(config *Config, servers map[string]*Server, overrides
 	}
 
 	result := map[string]any{
-		"protocolVersion": "2024-11-05",
+		"protocolVersion": facadeProtocolVersion,
 		"serverInfo":      serverInfo,
 		"capabilities":    capabilities,
 		"tools":           tools,
@@ -397,27 +395,7 @@ func buildInitializeResult(config *Config, servers map[string]*Server, overrides
 	return result
 }
 
-const (
-	facadeSearchToolName = "search"
-	facadeFetchToolName  = "fetch"
-)
-
-func searchToolDescriptor() map[string]any {
-	return map[string]any{
-		"name":        facadeSearchToolName,
-		"description": "Lightweight search placeholder exposed for ChatGPT connector verification.",
-		"inputSchema": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"query": map[string]any{
-					"title": "Query",
-					"type":  "string",
-				},
-			},
-			"required": []string{"query"},
-		},
-	}
-}
+const facadeFetchToolName = "fetch"
 
 func fetchToolDescriptor() map[string]any {
 	return map[string]any{
@@ -434,24 +412,6 @@ func fetchToolDescriptor() map[string]any {
 			"required": []string{"id"},
 		},
 	}
-}
-
-func ensureSearchDescriptor(descriptor map[string]any) map[string]any {
-	base := mergeWithFacadeDefaults(descriptor, searchToolDescriptor())
-	schema, _ := base["inputSchema"].(map[string]any)
-	if schema == nil {
-		base["inputSchema"] = searchToolDescriptor()["inputSchema"]
-		return base
-	}
-	props := ensurePropertiesMap(schema)
-	fallbackProps, _ := searchToolDescriptor()["inputSchema"].(map[string]any)["properties"].(map[string]any)
-	if fallbackProps != nil {
-		if _, ok := props["query"]; !ok {
-			props["query"] = fallbackProps["query"]
-		}
-	}
-	ensureRequiredField(schema, "query")
-	return base
 }
 
 func ensureFetchDescriptor(descriptor map[string]any) map[string]any {
@@ -532,12 +492,4 @@ func removeRequiredField(schema map[string]any, field string) {
 		filtered = append(filtered, item)
 	}
 	schema["required"] = filtered
-}
-
-func searchManifestDescriptor() map[string]any {
-	return searchToolDescriptor()
-}
-
-func fetchManifestDescriptor() map[string]any {
-	return fetchToolDescriptor()
 }

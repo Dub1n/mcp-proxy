@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -24,7 +25,7 @@ type Client struct {
 	promptOverrides map[string]promptOverrideConfig
 }
 
-func newMCPClient(name string, conf *MCPClientConfigV2) (*Client, error) {
+func newMCPClient(ctx context.Context, name string, conf *MCPClientConfigV2) (*Client, error) {
 	clientInfo, pErr := parseMCPClientConfigV2(conf)
 	if pErr != nil {
 		return nil, pErr
@@ -35,9 +36,20 @@ func newMCPClient(name string, conf *MCPClientConfigV2) (*Client, error) {
 		for kk, vv := range v.Env {
 			envs = append(envs, fmt.Sprintf("%s=%s", kk, vv))
 		}
-		mcpClient, err := client.NewStdioMCPClient(v.Command, envs, v.Args...)
-		if err != nil {
+		stdio := transport.NewStdio(v.Command, envs, v.Args...)
+		if err := stdio.Start(ctx); err != nil {
 			return nil, err
+		}
+		mcpClient := client.NewClient(stdio)
+		if err := mcpClient.Start(ctx); err != nil {
+			return nil, err
+		}
+		if stderr, ok := client.GetStderr(mcpClient); ok {
+			go func() {
+				if _, err := io.Copy(io.Discard, stderr); err != nil && ctx.Err() == nil {
+					log.Printf("<%s> Failed to drain stderr: %v", name, err)
+				}
+			}()
 		}
 
 		return &Client{
@@ -62,7 +74,7 @@ func newMCPClient(name string, conf *MCPClientConfigV2) (*Client, error) {
 			options:         conf.Options,
 		}, nil
 	case *StreamableMCPClientConfig:
-		var options []transport.StreamableHTTPCOption
+		options := []transport.StreamableHTTPCOption{transport.WithContinuousListening()}
 		if len(v.Headers) > 0 {
 			options = append(options, transport.WithHTTPHeaders(v.Headers))
 		}
@@ -113,10 +125,7 @@ func (c *Client) addToMCPServer(ctx context.Context, clientInfo mcp.Implementati
 	_ = c.addResourcesToServer(ctx, srv)
 	_ = c.addResourceTemplatesToServer(ctx, srv)
 
-	if c.needPing {
-		go c.startPingTask(ctx)
-	}
-	return nil
+	return ctx.Err()
 }
 
 func (c *Client) startPingTask(ctx context.Context) {
@@ -146,7 +155,26 @@ func (c *Client) startPingTask(ctx context.Context) {
 }
 
 func (c *Client) addToolsToServer(ctx context.Context, srv *Server) error {
+	tools, err := c.listTools(ctx)
+	if err != nil {
+		return err
+	}
+	c.setTools(srv, tools)
+	return nil
+}
+
+func (c *Client) setTools(srv *Server, tools []mcp.Tool) {
+	entries := make([]server.ServerTool, 0, len(tools))
+	for _, tool := range tools {
+		entries = append(entries, server.ServerTool{Tool: tool, Handler: c.client.CallTool})
+	}
+	srv.mcpServer.SetTools(entries...)
+	srv.tools = tools
+}
+
+func (c *Client) listTools(ctx context.Context) ([]mcp.Tool, error) {
 	toolsRequest := mcp.ListToolsRequest{}
+	var listed []mcp.Tool
 	filterFunc := func(toolName string) bool {
 		return true
 	}
@@ -182,17 +210,12 @@ func (c *Client) addToolsToServer(ctx context.Context, srv *Server) error {
 	for {
 		tools, err := c.client.ListTools(ctx, toolsRequest)
 		if err != nil {
-			return err
-		}
-		if len(tools.Tools) == 0 {
-			break
+			return nil, err
 		}
 		log.Printf("<%s> Successfully listed %d tools", c.name, len(tools.Tools))
 		for _, tool := range tools.Tools {
 			if filterFunc(tool.Name) {
-				log.Printf("<%s> Adding tool %s", c.name, tool.Name)
-				srv.mcpServer.AddTool(tool, c.client.CallTool)
-				srv.addTool(tool)
+				listed = append(listed, tool)
 			}
 		}
 		if tools.NextCursor == "" {
@@ -201,7 +224,7 @@ func (c *Client) addToolsToServer(ctx context.Context, srv *Server) error {
 		toolsRequest.Params.Cursor = tools.NextCursor
 	}
 
-	return nil
+	return listed, nil
 }
 
 func (c *Client) addPromptsToServer(ctx context.Context, srv *Server) error {
@@ -355,10 +378,6 @@ func newMCPServer(name string, serverConfig *MCPProxyConfigV2, clientConfig *MCP
 	}
 
 	return srv, nil
-}
-
-func (s *Server) addTool(tool mcp.Tool) {
-	s.tools = append(s.tools, tool)
 }
 
 func (s *Server) addPrompt(prompt mcp.Prompt) {

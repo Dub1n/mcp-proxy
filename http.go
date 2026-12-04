@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,7 +160,8 @@ func emitReadinessEvent(w http.ResponseWriter, flusher http.Flusher) bool {
 	return true
 }
 
-func handleSSE(w http.ResponseWriter, r *http.Request, endpoint string) {
+func handleSSE(w http.ResponseWriter, r *http.Request, endpoint string, catalog *toolCatalog) {
+	view := catalog.current.Load()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
@@ -220,6 +221,12 @@ endpointDone:
 	notify := r.Context().Done()
 	for {
 		select {
+		case <-view.changed:
+			view = catalog.current.Load()
+			if _, err := io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
 		case <-notify:
 			if readyTicker != nil {
 				readyTicker.Stop()
@@ -293,30 +300,10 @@ func buildManifestDocument(
 	manifestCfg *ManifestConfig,
 	baseURL *url.URL,
 	r *http.Request,
-	tools []mcp.Tool,
+	tools []map[string]any,
 	prompts []mcp.Prompt,
 	resources []mcp.Resource,
 	templates []mcp.ResourceTemplate,
-) map[string]any {
-	var overrides *ToolOverrideSet
-	if manifestCfg != nil && len(manifestCfg.ToolOverrides) > 0 {
-		overrides = &ToolOverrideSet{
-			ToolOverrides: copyToolOverrideMap(manifestCfg.ToolOverrides),
-			Servers:       make(map[string]*toolOverrideFragment),
-		}
-	}
-	return buildManifestDocumentWithOverrides(manifestCfg, baseURL, r, tools, prompts, resources, templates, overrides)
-}
-
-func buildManifestDocumentWithOverrides(
-	manifestCfg *ManifestConfig,
-	baseURL *url.URL,
-	r *http.Request,
-	tools []mcp.Tool,
-	prompts []mcp.Prompt,
-	resources []mcp.Resource,
-	templates []mcp.ResourceTemplate,
-	overrides *ToolOverrideSet,
 ) map[string]any {
 	if manifestCfg == nil {
 		manifestCfg = &ManifestConfig{}
@@ -357,56 +344,16 @@ func buildManifestDocumentWithOverrides(
 		resourceEntries = append(resourceEntries, res)
 	}
 
-	toolDescriptors := make(map[string]map[string]any)
-	for _, tool := range tools {
-		descriptor := toolDescriptorFromServer(tool)
-		if tool.Name == facadeSearchToolName {
-			descriptor = mergeWithFacadeDefaults(descriptor, searchToolDescriptor())
-		} else if tool.Name == facadeFetchToolName {
-			descriptor = mergeWithFacadeDefaults(descriptor, fetchToolDescriptor())
-		}
-		if descriptor == nil {
-			continue
-		}
-		if existing, exists := toolDescriptors[tool.Name]; exists {
-			toolDescriptors[tool.Name] = mergeToolDescriptors(existing, descriptor)
-		} else {
-			toolDescriptors[tool.Name] = descriptor
-		}
-	}
-	for name, descriptor := range toolDescriptors {
-		toolDescriptors[name] = applyToolOverride(name, descriptor, overrides)
-	}
-
-	if _, ok := toolDescriptors[facadeSearchToolName]; !ok {
-		toolDescriptors[facadeSearchToolName] = searchManifestDescriptor()
-	}
-	if _, ok := toolDescriptors[facadeFetchToolName]; !ok {
-		toolDescriptors[facadeFetchToolName] = fetchManifestDescriptor()
-	}
-	toolDescriptors[facadeSearchToolName] = applyToolOverride(facadeSearchToolName, toolDescriptors[facadeSearchToolName], overrides)
-	toolDescriptors[facadeFetchToolName] = applyToolOverride(facadeFetchToolName, toolDescriptors[facadeFetchToolName], overrides)
-
-	toolNames := make([]string, 0, len(toolDescriptors))
-	for name := range toolDescriptors {
-		toolNames = append(toolNames, name)
-	}
-	sort.Strings(toolNames)
-
-	toolEntries := make([]any, 0, len(toolNames))
-	for _, name := range toolNames {
-		toolEntries = append(toolEntries, toolDescriptors[name])
-	}
-
 	payload := map[string]any{
-		"name":        manifestCfg.Name,
-		"version":     manifestCfg.Version,
-		"description": manifestCfg.Description,
-		"tools":       toolEntries,
-		"prompts":     prompts,
-		"resources":   resourceEntries,
-		"endpoint":    endpointPath,
-		"endpointURL": endpointURL,
+		"protocolVersion": facadeProtocolVersion,
+		"name":            manifestCfg.Name,
+		"version":         manifestCfg.Version,
+		"description":     manifestCfg.Description,
+		"tools":           tools,
+		"prompts":         prompts,
+		"resources":       resourceEntries,
+		"endpoint":        endpointPath,
+		"endpointURL":     endpointURL,
 	}
 	if len(templates) > 0 {
 		payload["resourceTemplates"] = templates
@@ -478,7 +425,7 @@ func resolveManifestVersion(config *Config, manifestCfg *ManifestConfig, doc map
 	return ""
 }
 
-func toolsListHTTPHandler(clientsReady *atomic.Bool, servers map[string]*Server, overrides *ToolOverrideSet, intended *catalogFile) http.HandlerFunc {
+func toolsListHTTPHandler(catalog *toolCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -486,13 +433,8 @@ func toolsListHTTPHandler(clientsReady *atomic.Bool, servers map[string]*Server,
 			return
 		}
 
-		if waitForClients(clientsReady, 2*time.Second) {
-			w.Header().Set("X-Proxy-Waited-For-Init", "true")
-		}
-
-		items := collectTools(servers, overrides, intended)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"tools": items})
+		_ = json.NewEncoder(w).Encode(map[string]any{"tools": catalog.current.Load().tools})
 	}
 }
 
@@ -503,19 +445,6 @@ func streamAliasHandler(mux *http.ServeMux, targetPath string) http.HandlerFunc 
 		r2.RequestURI = ""
 		mux.ServeHTTP(w, r2)
 	}
-}
-
-func waitForClients(clientsReady *atomic.Bool, timeout time.Duration) bool {
-	if clientsReady == nil {
-		return false
-	}
-	deadline := time.Now().Add(timeout)
-	waited := false
-	for !clientsReady.Load() && time.Now().Before(deadline) {
-		waited = true
-		time.Sleep(50 * time.Millisecond)
-	}
-	return waited
 }
 
 func generatedAtValue(snapshot map[string]any) string {
@@ -593,35 +522,11 @@ func startHTTPServer(config *Config) error {
 		toolIndex     = make(map[string]string)
 		promptIndex   = make(map[string]string)
 		resourceIndex = make(map[string]string)
-		clientsReady  atomic.Bool
 	)
-
-	// helper to rebuild index from current servers
-	rebuildIndex := func() {
-		tmpTools := make(map[string]string)
-		tmpPrompts := make(map[string]string)
-		tmpResources := make(map[string]string)
-		for name, srv := range servers {
-			for _, t := range srv.tools {
-				tmpTools[t.Name] = name
-				if toolOverrides != nil {
-					if alias, ok := toolOverrides.AliasForTool(t.Name); ok {
-						tmpTools[alias] = name
-					}
-				}
-			}
-			for _, p := range srv.prompts {
-				tmpPrompts[p.Name] = name
-			}
-			for _, res := range srv.resources {
-				tmpResources[res.URI] = name
-			}
-		}
-		indexMu.Lock()
-		toolIndex = tmpTools
-		promptIndex = tmpPrompts
-		resourceIndex = tmpResources
-		indexMu.Unlock()
+	liveServers := func() map[string]*Server {
+		indexMu.RLock()
+		defer indexMu.RUnlock()
+		return maps.Clone(servers)
 	}
 
 	// ---- manifest handler (single public endpoint) ----
@@ -685,31 +590,26 @@ func startHTTPServer(config *Config) error {
 		}
 	}
 
+	catalog := openToolCatalog(stateDir, config, toolOverrides, intendedCatalog)
 	httpMux.HandleFunc("/.well-known/mcp/manifest.json", func(w http.ResponseWriter, r *http.Request) {
-		allTools := make([]mcp.Tool, 0)
 		allPrompts := make([]mcp.Prompt, 0)
 		allResources := make([]mcp.Resource, 0)
 		allResourceTemplates := make([]mcp.ResourceTemplate, 0)
 
-		for name, srv := range servers {
+		for name, srv := range liveServers() {
 			if !serverEnabled(toolOverrides, name) {
 				continue
-			}
-			for _, tool := range srv.tools {
-				if !toolEnabled(toolOverrides, name, tool.Name) {
-					continue
-				}
-				allTools = append(allTools, tool)
 			}
 			allPrompts = append(allPrompts, srv.prompts...)
 			allResources = append(allResources, srv.resources...)
 			allResourceTemplates = append(allResourceTemplates, srv.resourceTemplates...)
 		}
 
-		doc := buildManifestDocumentWithOverrides(manifestCfg, baseURL, r, allTools, allPrompts, allResources, allResourceTemplates, toolOverrides)
+		doc := buildManifestDocument(manifestCfg, baseURL, r, catalog.current.Load().tools, allPrompts, allResources, allResourceTemplates)
 		doc["servers"] = manifestServerEntries(config, manifestCfg, doc)
 
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(doc)
 	})
 
@@ -717,7 +617,7 @@ func startHTTPServer(config *Config) error {
 	if !strings.HasPrefix(toolsPath, "/") {
 		toolsPath = "/" + toolsPath
 	}
-	httpMux.HandleFunc(toolsPath, toolsListHTTPHandler(&clientsReady, servers, toolOverrides, intendedCatalog))
+	httpMux.HandleFunc(toolsPath, toolsListHTTPHandler(catalog))
 
 	streamPath := path.Join(baseURL.Path, "stream")
 	if !strings.HasPrefix(streamPath, "/") {
@@ -782,67 +682,87 @@ func startHTTPServer(config *Config) error {
 	info := mcp.Implementation{Name: config.McpProxy.Name}
 
 	for name, clientConfig := range config.McpServers {
-		mcpClient, err := newMCPClient(name, clientConfig)
-		if err != nil {
-			return err
-		}
-		if toolOverrides != nil {
-			if fragment := toolOverrides.Servers[name]; fragment != nil {
-				mcpClient.promptOverrides = fragment.Prompts
+		connect := func() error {
+			log.Printf("<%s> Connecting", name)
+			server, err := newMCPServer(name, config.McpProxy, clientConfig)
+			if err != nil {
+				return err
 			}
-		}
-		server, err := newMCPServer(name, config.McpProxy, clientConfig)
-		if err != nil {
-			return err
-		}
-		servers[name] = server
-
-		nameCopy := name
-		clientConfigCopy := clientConfig
-		mcpClientCopy := mcpClient
-		serverCopy := server
-
-		eg.Go(func() error {
-			log.Printf("<%s> Connecting", nameCopy)
-			if addErr := mcpClientCopy.addToMCPServer(ctx, info, serverCopy); addErr != nil {
-				log.Printf("<%s> Failed to add client to server: %v", nameCopy, addErr)
-				if clientConfigCopy.Options.PanicIfInvalid.OrElse(false) {
-					return addErr
+			processCtx, cancelProcess := context.WithCancel(ctx)
+			mcpClient, err := newMCPClient(processCtx, name, clientConfig)
+			if err != nil {
+				cancelProcess()
+				return err
+			}
+			if toolOverrides != nil {
+				if fragment := toolOverrides.Servers[name]; fragment != nil {
+					mcpClient.promptOverrides = fragment.Prompts
 				}
-				return nil
 			}
-			log.Printf("<%s> Connected", nameCopy)
+			// SSE keeps the context passed to Start; cancel only on an actual timeout.
+			startupTimer := time.AfterFunc(5*time.Second, cancelProcess)
+			err = mcpClient.addToMCPServer(processCtx, info, server)
+			if !startupTimer.Stop() {
+				err = context.DeadlineExceeded
+			}
+			if err != nil {
+				cancelProcess()
+				go closeDownstream(name, mcpClient)
+				return err
+			}
+			go func() {
+				<-processCtx.Done()
+				cancelProcess()
+				closeDownstream(name, mcpClient)
+			}()
+			if mcpClient.needPing {
+				go mcpClient.startPingTask(processCtx)
+			}
+			log.Printf("<%s> Connected", name)
 
 			// add route for this server
-			mws := []MiddlewareFunc{recoverMiddleware(nameCopy)}
-			if clientConfigCopy.Options.LogEnabled.OrElse(false) {
-				mws = append(mws, loggerMiddleware(nameCopy))
+			mws := []MiddlewareFunc{recoverMiddleware(name)}
+			if clientConfig.Options.LogEnabled.OrElse(false) {
+				mws = append(mws, loggerMiddleware(name))
 			}
-			if len(clientConfigCopy.Options.AuthTokens) > 0 {
-				mws = append(mws, newAuthMiddleware(clientConfigCopy.Options.AuthTokens))
+			if len(clientConfig.Options.AuthTokens) > 0 {
+				mws = append(mws, newAuthMiddleware(clientConfig.Options.AuthTokens))
 			}
-			mcpRoute := routeFor(baseURL.Path, nameCopy)
-			log.Printf("<%s> Handling requests at %s", nameCopy, mcpRoute)
-			httpMux.Handle(mcpRoute, chainMiddleware(serverCopy.handler, mws...))
+			mcpRoute := routeFor(baseURL.Path, name)
+			log.Printf("<%s> Handling requests at %s", name, mcpRoute)
+			httpMux.Handle(mcpRoute, chainMiddleware(server.handler, mws...))
 
 			// index catalog entries for this server
 			indexMu.Lock()
-			for _, t := range serverCopy.tools {
-				toolIndex[t.Name] = nameCopy
-				if toolOverrides != nil {
-					if alias, ok := toolOverrides.AliasForTool(t.Name); ok {
-						toolIndex[alias] = nameCopy
-					}
-				}
+			servers[name] = server
+			toolIndex = indexLiveTools(servers, toolOverrides)
+			for _, p := range server.prompts {
+				promptIndex[p.Name] = name
 			}
-			for _, p := range serverCopy.prompts {
-				promptIndex[p.Name] = nameCopy
-			}
-			for _, res := range serverCopy.resources {
-				resourceIndex[res.URI] = nameCopy
+			for _, res := range server.resources {
+				resourceIndex[res.URI] = name
 			}
 			indexMu.Unlock()
-
+			catalog.register(name, server.tools)
+			mcpClient.watchToolChanges(processCtx, func(tools []mcp.Tool) {
+				next := *server
+				mcpClient.setTools(&next, tools)
+				indexMu.Lock()
+				servers[name] = &next
+				toolIndex = indexLiveTools(servers, toolOverrides)
+				indexMu.Unlock()
+				catalog.register(name, tools)
+			})
+			return nil
+		}
+		eg.Go(func() error {
+			if err := connect(); err != nil {
+				log.Printf("<%s> Failed to add client to server: %v", name, err)
+				if clientConfig.Options.PanicIfInvalid.OrElse(false) {
+					return err
+				}
+				go retryDownstream(ctx, name, connect)
+			}
 			return nil
 		})
 	}
@@ -852,18 +772,18 @@ func startHTTPServer(config *Config) error {
 		if err := eg.Wait(); err != nil {
 			log.Fatalf("Failed to initialize clients: %v", err)
 		}
-		clientsReady.Store(true)
-		log.Printf("All clients initialized")
+		log.Printf("All initial downstream attempts settled")
 		snapshot := &readinessSnapshot{
 			ReadyAt:     time.Now().UTC(),
-			ServerCount: len(config.McpServers),
+			ServerCount: len(liveServers()),
 		}
 		readyState.Store(snapshot)
 		log.Printf("<facade> Ready: downstream servers=%d readyAt=%s", snapshot.ServerCount, snapshot.ReadyAt.Format(time.RFC3339Nano))
 
 		if emitLiveCatalog {
+			servers := liveServers()
 			now := time.Now().UTC()
-			liveCatalogSnapshot := buildLiveCatalogSnapshot(config, servers, toolOverrides, intendedCatalog, now)
+			liveCatalogSnapshot := buildLiveCatalogSnapshot(config, servers, catalog.current.Load(), now)
 			if path, err := writeSnapshotWithHistory(stateDir, filepath.Join(stateDir, "live_catalog.json"), liveCatalogSnapshot, liveHistoryCount, now); err != nil {
 				log.Printf("<catalog> failed to write live catalog snapshot: %v", err)
 			} else {
@@ -946,7 +866,7 @@ func startHTTPServer(config *Config) error {
 			messageEndpoint := fmt.Sprintf("%s?sessionId=%s", publicEndpoint.String(), sessionID)
 			w.Header().Set("mcp-session-id", sessionID)
 			log.Printf("<facade> SSE session=%s endpoint=%s", sessionID, messageEndpoint)
-			handleSSE(w, r, messageEndpoint)
+			handleSSE(w, r, messageEndpoint, catalog)
 			log.Printf("<facade> %s %s?%s -> %d", r.Method, r.URL.Path, r.URL.RawQuery, http.StatusOK)
 			return
 
@@ -989,50 +909,18 @@ func startHTTPServer(config *Config) error {
 
 			switch req.Method {
 			case "initialize":
-				// wait briefly for readiness (up to 2s) so we can return a non-empty catalog
-				deadline := time.Now().Add(2 * time.Second)
-				waited := false
-				for !clientsReady.Load() && time.Now().Before(deadline) {
-					waited = true
-					time.Sleep(50 * time.Millisecond)
-				}
-				if waited {
-					w.Header().Set("X-Proxy-Waited-For-Init", "true")
-				}
-
-				result := buildInitializeResult(config, servers, toolOverrides, intendedCatalog)
+				result := initializeResult(config, liveServers(), catalog.current.Load().tools)
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, result))
 				return
 
 			case "tools/list":
-				// same readiness wait
-				deadline := time.Now().Add(2 * time.Second)
-				waited := false
-				for !clientsReady.Load() && time.Now().Before(deadline) {
-					waited = true
-					time.Sleep(50 * time.Millisecond)
-				}
-				if waited {
-					w.Header().Set("X-Proxy-Waited-For-Init", "true")
-				}
-
-				items := collectTools(servers, toolOverrides, intendedCatalog)
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{"tools": items}))
+				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{"tools": catalog.current.Load().tools}))
 				return
 
 			case "prompts/list":
-				deadline := time.Now().Add(2 * time.Second)
-				waited := false
-				for !clientsReady.Load() && time.Now().Before(deadline) {
-					waited = true
-					time.Sleep(50 * time.Millisecond)
-				}
-				if waited {
-					w.Header().Set("X-Proxy-Waited-For-Init", "true")
-				}
-				items := collectPrompts(servers)
+				items := collectPrompts(liveServers())
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{"prompts": items}))
 				return
@@ -1053,12 +941,6 @@ func startHTTPServer(config *Config) error {
 				indexMu.RLock()
 				serverName, ok := promptIndex[p.Name]
 				indexMu.RUnlock()
-				if !ok {
-					rebuildIndex()
-					indexMu.RLock()
-					serverName, ok = promptIndex[p.Name]
-					indexMu.RUnlock()
-				}
 				if !ok {
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(rpcError(req.ID, -32601, "Unknown prompt: "+p.Name))
@@ -1081,16 +963,7 @@ func startHTTPServer(config *Config) error {
 				return
 
 			case "resources/list":
-				deadline := time.Now().Add(2 * time.Second)
-				waited := false
-				for !clientsReady.Load() && time.Now().Before(deadline) {
-					waited = true
-					time.Sleep(50 * time.Millisecond)
-				}
-				if waited {
-					w.Header().Set("X-Proxy-Waited-For-Init", "true")
-				}
-				items := collectResources(servers)
+				items := collectResources(liveServers())
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{"resources": items}))
 				return
@@ -1110,12 +983,6 @@ func startHTTPServer(config *Config) error {
 				indexMu.RLock()
 				serverName, ok := resourceIndex[p.URI]
 				indexMu.RUnlock()
-				if !ok {
-					rebuildIndex()
-					indexMu.RLock()
-					serverName, ok = resourceIndex[p.URI]
-					indexMu.RUnlock()
-				}
 				if !ok {
 					w.Header().Set("Content-Type", "application/json")
 					_ = json.NewEncoder(w).Encode(rpcError(req.ID, -32601, "Unknown resource: "+p.URI))
@@ -1138,16 +1005,7 @@ func startHTTPServer(config *Config) error {
 				return
 
 			case "resources/templates/list":
-				deadline := time.Now().Add(2 * time.Second)
-				waited := false
-				for !clientsReady.Load() && time.Now().Before(deadline) {
-					waited = true
-					time.Sleep(50 * time.Millisecond)
-				}
-				if waited {
-					w.Header().Set("X-Proxy-Waited-For-Init", "true")
-				}
-				items := collectResourceTemplates(servers)
+				items := collectResourceTemplates(liveServers())
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{"resourceTemplates": items}))
 				return
@@ -1157,33 +1015,7 @@ func startHTTPServer(config *Config) error {
 				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, map[string]any{}))
 				return
 
-			case facadeSearchToolName:
-				var p struct {
-					Query string `json:"query"`
-				}
-				if len(req.Params) > 0 {
-					_ = json.Unmarshal(req.Params, &p)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				payload := buildFacadeSearchPayload(p.Query)
-				_ = json.NewEncoder(w).Encode(rpcOK(req.ID, payload))
-				if results, ok := payload["results"].([]map[string]any); ok {
-					log.Printf("<facade> search (static) query=%q hits=%d", p.Query, len(results))
-				} else {
-					log.Printf("<facade> search (static) query=%q", p.Query)
-				}
-				return
-
 			case "tools/call":
-				// ensure we have an index; rebuild lazily if empty
-				indexMu.RLock()
-				idxEmpty := len(toolIndex) == 0
-				indexMu.RUnlock()
-				if idxEmpty {
-					rebuildIndex()
-					w.Header().Set("X-Proxy-Rebuilt-Index", "true")
-				}
-
 				var p struct {
 					Name      string          `json:"name"`
 					Arguments json.RawMessage `json:"arguments"`
@@ -1203,24 +1035,6 @@ func startHTTPServer(config *Config) error {
 					if original, ok := toolOverrides.OriginalForAlias(p.Name); ok {
 						p.Name = original
 					}
-				}
-
-				if p.Name == facadeSearchToolName {
-					var searchArgs struct {
-						Query string `json:"query"`
-					}
-					if len(p.Arguments) > 0 {
-						_ = json.Unmarshal(p.Arguments, &searchArgs)
-					}
-					w.Header().Set("Content-Type", "application/json")
-					payload := buildFacadeSearchPayload(searchArgs.Query)
-					_ = json.NewEncoder(w).Encode(rpcOK(req.ID, payload))
-					if results, ok := payload["results"].([]map[string]any); ok {
-						log.Printf("<facade> tools/call search (static) query=%q hits=%d", searchArgs.Query, len(results))
-					} else {
-						log.Printf("<facade> tools/call search (static) query=%q", searchArgs.Query)
-					}
-					return
 				}
 
 				if p.Name == facadeFetchToolName {
@@ -1251,16 +1065,12 @@ func startHTTPServer(config *Config) error {
 				serverName, ok := toolIndex[p.Name]
 				indexMu.RUnlock()
 				if !ok {
-					// last-ditch: rebuild and check again
-					rebuildIndex()
-					indexMu.RLock()
-					serverName, ok = toolIndex[p.Name]
-					indexMu.RUnlock()
-				}
-				if !ok {
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(rpcError(req.ID, -32601, "Unknown tool: "+p.Name))
-					log.Printf("<facade> tools/call unknown tool=%s", incomingName)
+					if _, cached := catalog.current.Load().names[incomingName]; cached {
+						_ = json.NewEncoder(w).Encode(rpcError(req.ID, -32004, "Tool backend unavailable: "+incomingName))
+					} else {
+						_ = json.NewEncoder(w).Encode(rpcError(req.ID, -32601, "Unknown tool: "+incomingName))
+					}
 					return
 				}
 

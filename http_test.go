@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"sync/atomic"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -92,8 +91,8 @@ func TestBuildInitializeResultIncludesServerInfo(t *testing.T) {
 		t.Fatalf("expected tools list but got %T", result["tools"])
 	}
 
-	if len(toolsValue) != 3 {
-		t.Fatalf("expected tools to include echo, search, fetch; got %d", len(toolsValue))
+	if len(toolsValue) != 2 {
+		t.Fatalf("expected echo and fetch without synthetic search; got %d", len(toolsValue))
 	}
 
 	found := make(map[string]map[string]any)
@@ -102,9 +101,6 @@ func TestBuildInitializeResultIncludesServerInfo(t *testing.T) {
 		found[name] = tool
 	}
 
-	if _, ok := found[facadeSearchToolName]; !ok {
-		t.Fatalf("expected facade search tool present")
-	}
 	if _, ok := found[facadeFetchToolName]; !ok {
 		t.Fatalf("expected facade fetch tool present")
 	}
@@ -156,41 +152,27 @@ func TestBuildManifestDocumentIncludesFacadeAndServerTools(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "https://example.com/.well-known/mcp/manifest.json", nil)
 
-	allTools := []mcp.Tool{
-		{Name: facadeFetchToolName},
-		{Name: facadeSearchToolName},
-		{Name: "extra"},
-	}
+	allTools := collectTools(map[string]*Server{"alpha": {tools: []mcp.Tool{{Name: "extra"}}}}, nil, nil)
 
 	doc := buildManifestDocument(manifestCfg, baseURL, req, allTools, nil, nil, nil)
 
-	rawTools, ok := doc["tools"].([]any)
+	rawTools, ok := doc["tools"].([]map[string]any)
 	if !ok {
 		t.Fatalf("expected tools slice, got %T", doc["tools"])
 	}
-	if len(rawTools) != 3 {
-		t.Fatalf("expected fetch, search, and extra tools, got %d", len(rawTools))
+	if len(rawTools) != 2 {
+		t.Fatalf("expected fetch and extra, got %d", len(rawTools))
 	}
 
 	found := map[string]bool{}
 	for _, entry := range rawTools {
-		switch v := entry.(type) {
-		case mcp.Tool:
-			found[v.Name] = true
-		case map[string]any:
-			if name, _ := v["name"].(string); name != "" {
-				found[name] = true
-			}
-		default:
-			t.Fatalf("unexpected tool descriptor type %T", entry)
+		if name, _ := entry["name"].(string); name != "" {
+			found[name] = true
 		}
 	}
 
 	if !found[facadeFetchToolName] {
 		t.Fatalf("fetch tool missing from manifest")
-	}
-	if !found[facadeSearchToolName] {
-		t.Fatalf("search tool missing from manifest")
 	}
 	if !found["extra"] {
 		t.Fatalf("expected extra tool from upstream to be present")
@@ -333,14 +315,13 @@ func TestToolOverridesApplyAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to parse base URL: %v", err)
 	}
-	doc := buildManifestDocumentWithOverrides(manifestCfg, baseURL, nil, []mcp.Tool{{Name: "read_file"}}, nil, nil, nil, set)
-	rawTools, ok := doc["tools"].([]any)
+	doc := buildManifestDocument(manifestCfg, baseURL, nil, tools, nil, nil, nil)
+	rawTools, ok := doc["tools"].([]map[string]any)
 	if !ok {
 		t.Fatalf("expected tools array in manifest")
 	}
 	found = false
-	for _, entry := range rawTools {
-		manifestTool := entry.(map[string]any)
+	for _, manifestTool := range rawTools {
 		if manifestTool["name"] != "fs_read_file" {
 			continue
 		}
@@ -400,15 +381,9 @@ func TestToolOverridesApplyAnnotations(t *testing.T) {
 }
 
 func TestToolsListHTTPHandlerReturnsCatalog(t *testing.T) {
-	var ready atomic.Bool
-	ready.Store(true)
-	servers := map[string]*Server{
-		"alpha": {
-			transport: MCPServerTypeStreamable,
-			tools:     []mcp.Tool{{Name: "fetch"}},
-		},
-	}
-	handler := toolsListHTTPHandler(&ready, servers, nil, nil)
+	catalog := openToolCatalog(t.TempDir(), &Config{}, nil, nil)
+	catalog.register("alpha", []mcp.Tool{mcp.NewTool("echo")})
+	handler := toolsListHTTPHandler(catalog)
 	req := httptest.NewRequest(http.MethodGet, "/tools/list", nil)
 	resp := httptest.NewRecorder()
 	handler(resp, req)
@@ -425,21 +400,21 @@ func TestToolsListHTTPHandlerReturnsCatalog(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected tools array in payload")
 	}
-	foundFetch := false
+	foundEcho := false
 	for _, item := range items {
 		if m, ok := item.(map[string]any); ok {
-			if name, _ := m["name"].(string); name == "fetch" {
-				foundFetch = true
+			if name, _ := m["name"].(string); name == "echo" {
+				foundEcho = true
 			}
 		}
 	}
-	if !foundFetch {
-		t.Fatalf("expected fetch tool in payload: %+v", items)
+	if !foundEcho {
+		t.Fatalf("expected echo tool in payload: %+v", items)
 	}
 }
 
 func TestToolsListHTTPHandlerRejectsNonGET(t *testing.T) {
-	handler := toolsListHTTPHandler(&atomic.Bool{}, map[string]*Server{}, nil, nil)
+	handler := toolsListHTTPHandler(openToolCatalog(t.TempDir(), &Config{}, nil, nil))
 	req := httptest.NewRequest(http.MethodPost, "/tools/list", nil)
 	resp := httptest.NewRecorder()
 	handler(resp, req)
@@ -472,7 +447,7 @@ func TestCollectToolsIncludesFacadeAndServerCatalog(t *testing.T) {
 		"alpha": {
 			tools: []mcp.Tool{
 				{
-					Name:        facadeSearchToolName,
+					Name:        "search",
 					Description: "Workspace search",
 					InputSchema: mcp.ToolInputSchema{Type: "object", Required: []string{"query"}},
 				},
@@ -496,7 +471,7 @@ func TestCollectToolsIncludesFacadeAndServerCatalog(t *testing.T) {
 
 	tools := collectTools(servers, nil, nil)
 	if len(tools) != 3 {
-		t.Fatalf("expected facade search/fetch plus summarize, got %d", len(tools))
+		t.Fatalf("expected downstream search and summarize plus fetch, got %d", len(tools))
 	}
 
 	fetched := make(map[string]map[string]any)
@@ -505,7 +480,7 @@ func TestCollectToolsIncludesFacadeAndServerCatalog(t *testing.T) {
 		fetched[name] = tool
 	}
 
-	search, ok := fetched[facadeSearchToolName]
+	search, ok := fetched["search"]
 	if !ok {
 		t.Fatalf("expected search tool present after filtering")
 	}
@@ -527,9 +502,9 @@ func TestCollectToolsIncludesFacadeAndServerCatalog(t *testing.T) {
 	}
 }
 
-func TestCollectToolsProvidesFacadeFallbacks(t *testing.T) {
+func TestCollectToolsProvidesOnlyFetchFallback(t *testing.T) {
 	tools := collectTools(map[string]*Server{}, nil, nil)
-	if len(tools) != 2 {
+	if len(tools) != 1 {
 		t.Fatalf("expected facade fallback tools, got %d entries", len(tools))
 	}
 	fetched := make(map[string]bool)
@@ -537,15 +512,11 @@ func TestCollectToolsProvidesFacadeFallbacks(t *testing.T) {
 		name, _ := tool["name"].(string)
 		fetched[name] = true
 		requiredField := map[string]string{
-			facadeSearchToolName: "query",
-			facadeFetchToolName:  "id",
+			facadeFetchToolName: "id",
 		}[name]
 		if requiredField != "" {
 			assertSchemaContains(t, tool["inputSchema"], requiredField)
 		}
-	}
-	if !fetched[facadeSearchToolName] {
-		t.Fatalf("expected fallback search tool present")
 	}
 	if !fetched[facadeFetchToolName] {
 		t.Fatalf("expected fallback fetch tool present")
@@ -577,33 +548,18 @@ func assertSchemaContains(t *testing.T, schemaValue any, requiredField string) {
 	t.Fatalf("schema missing required field %q: %v", requiredField, decoded)
 }
 
-func TestBuildFacadeSearchPayloadReturnsDeterministicHits(t *testing.T) {
-	payload := buildFacadeSearchPayload("connector compliance")
-	resultsValue, ok := payload["results"]
-	if !ok {
-		t.Fatalf("expected results key in payload")
-	}
-	results, ok := resultsValue.([]map[string]any)
-	if !ok {
-		t.Fatalf("expected results slice but got %T", resultsValue)
-	}
-	if len(results) == 0 {
-		t.Fatalf("expected at least one search hit")
-	}
-
-	expectedIDs := map[string]bool{
-		"repo:docs/SPEC-v1.md":                               true,
-		"repo:dev/chat_gpt_connector_compliant_reference.md": true,
-		"repo:dev/compliance_handoff.md":                     true,
-	}
-
-	for _, entry := range results {
-		id, _ := entry["id"].(string)
-		if !expectedIDs[id] {
-			t.Fatalf("unexpected search id %q", id)
+func TestBuildFacadeFetchPayloadReturnsDeterministicDocuments(t *testing.T) {
+	for _, id := range []string{
+		"repo:docs/SPEC-v1.md",
+		"repo:dev/chat_gpt_connector_compliant_reference.md",
+		"repo:dev/compliance_handoff.md",
+	} {
+		entry, ok := buildFacadeFetchPayload(id)
+		if !ok || entry["id"] != id {
+			t.Fatalf("document %q not returned: %v", id, entry)
 		}
 		if _, ok := entry["text"].(string); !ok {
-			t.Fatalf("expected search hit %q to include text", id)
+			t.Fatalf("expected document %q to include text", id)
 		}
 		metadata, ok := entry["metadata"].(map[string]any)
 		if !ok {
@@ -613,8 +569,7 @@ func TestBuildFacadeSearchPayloadReturnsDeterministicHits(t *testing.T) {
 			t.Fatalf("expected snippet for hit %q", id)
 		}
 	}
-
-	if len(results) != len(expectedIDs) {
-		t.Fatalf("expected exactly %d hits, got %d", len(expectedIDs), len(results))
+	if _, ok := buildFacadeFetchPayload("missing"); ok {
+		t.Fatal("unknown document ID returned a result")
 	}
 }

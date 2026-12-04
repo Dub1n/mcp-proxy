@@ -1,10 +1,7 @@
 package main
 
-// facadeSearchHit represents a deterministic example search hit surfaced during
-// ChatGPT connector verification. These entries should mirror real documents so
-// the verifier can fetch follow-up content without depending on upstream
-// indexes.
-type facadeSearchHit struct {
+// facadeDocument is a deterministic document available by ID without an upstream index.
+type facadeDocument struct {
 	ID      string
 	Title   string
 	Text    string
@@ -12,7 +9,7 @@ type facadeSearchHit struct {
 	Snippet string
 }
 
-var defaultFacadeSearchHits = []facadeSearchHit{
+var facadeDocuments = []facadeDocument{
 	{
 		ID:    "repo:docs/SPEC-v1.md",
 		Title: "SPEC-v1.md",
@@ -37,24 +34,8 @@ var defaultFacadeSearchHits = []facadeSearchHit{
 	},
 }
 
-func buildFacadeSearchPayload(_ string) map[string]any {
-	results := make([]map[string]any, 0, len(defaultFacadeSearchHits))
-	for _, hit := range defaultFacadeSearchHits {
-		results = append(results, map[string]any{
-			"id":    hit.ID,
-			"title": hit.Title,
-			"text":  hit.Text,
-			"url":   hit.URL,
-			"metadata": map[string]any{
-				"snippet": hit.Snippet,
-			},
-		})
-	}
-	return map[string]any{"results": results}
-}
-
 func buildFacadeFetchPayload(id string) (map[string]any, bool) {
-	for _, hit := range defaultFacadeSearchHits {
+	for _, hit := range facadeDocuments {
 		if hit.ID != id {
 			continue
 		}
